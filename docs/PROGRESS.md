@@ -1280,6 +1280,21 @@ The owner's request (2026-11-13): connect Microsoft (Outlook) calendars and add 
 - Sync runs while Endless is open; nothing syncs in the background while it's closed.
 - Google Testing mode signs out every 7 days (the card says "Sign in again").
 
+## Fixes from a code review (2026-11-30)
+
+| Item | Status | Where |
+|---|---|---|
+| **A damaged page file stopped the app from starting.** Startup loads every notebook whose index row is out of date. One page file that's cut short, not UTF-8, or not a page made `loadLibrary` throw before `runApp`. | Fixed. `loadNotebook` throws `DamagedNotebook`. The library lists that notebook from its notebook.json and tries again at the next start. Opening it says "One of its pages is damaged. Nothing in it has been changed." instead of "deleted on another device". Nothing is written over the file, and sync still fails for that notebook as before, so the cloud copy stays as it is. | `lib/board/store.dart`, `loadLibrary` (`lib/library/library.dart`), `_Missing` (`lib/ui/routes.dart`) |
+| **Locking left unencrypted versions on the disk.** Versions kept before a page or notebook had a password stayed as plain `.json` in `versions/`; named ones stayed for good. | Fixed. `lockNow` seals the clear versions of every page it locks, keeping their names. It runs on each lock, so one left by a crash is sealed next time. Taking a password off opens its versions again, so they stay readable once the key is forgotten. | `VersionStore.sealClear` / `openSealed` (`lib/sync/versions.dart`), `lockNow`, `removePageLock`, `removeNotebookLock` (`lib/state/notebook.dart`) |
+| **Importing a board file over a notebook deleted it first**, version history too. A failure part way lost the original, and a sync in that gap could take the notebook for deleted here. | Fixed. The replacement is written to `<id>.board.import` and swapped in at the end by two renames (the old package is `<id>.board.old` between them). A failure before the swap leaves the notebook as it was. Version history stays, and each page is kept first as a version, "Before an import". It runs on the write queue. `listNotebookIds` counts a lone `.old`, so sync never sees the notebook missing. At start, `recoverReplaces` finishes or undoes a swap a crash stopped. | `importBoardFile` (`lib/transfer/board_file.dart`), `replaceNotebook` / `recoverReplaces` (`lib/board/store.dart`), `_replace` / `_keepPages` (`lib/transfer/transfer.dart`), `VersionReason.imported` |
+| **An error after a save counted as a failed save.** The cover, the sync notice, version history and clearing the journal ran in the same `try` as the disk write. If one threw, the save was retried every 2 s for good, and sync and the journal never heard of it. | Fixed. Only writing the pages and notebook.json can fail a save; each step after it is caught on its own. | `_write`, `_afterSave` (`lib/state/notebook.dart`) |
+
+### Not done yet / known limits
+- **A notebook with a damaged page can't be opened at all.** Proposed (2026-11-30): the page loads read-only, like a locked one, with a card offering Bring back a version, Use the copy in Google Drive/OneDrive, or Start this page again. The damaged file is copied to `damaged/` first, and sync skips the notebook until the page is mended.
+- A page with a password, kept as a version before an import, opens only with its old password if the imported file has the same lock.json (a backup of this notebook does). Otherwise it can't be opened.
+- On Windows, a file in use in the notebook (a video playing) can stop the swap's rename: the import then fails and the notebook stays as it was.
+- Taking a page's own password off while the notebook's password still covers it leaves that page's versions sealed with the old key, so they can't be read (as before).
+
 ## Storage layout
 
 ```

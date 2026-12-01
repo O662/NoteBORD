@@ -1584,11 +1584,11 @@ class NotebookNotifier extends Notifier<NotebookState> {
     Set<String> written, {
     bool cover = true,
   }) async {
+    // Each page is encoded once; its bytes for version history only when a
+    // version is due (every 10 minutes).
+    final kept = <(String, Uint8List Function(), bool)>[];
     try {
       // Page files first: notebook.json never lists a page that isn't written.
-      // Each page is encoded once; its bytes for version history only when
-      // a version is due (every 10 minutes).
-      final kept = <(String, Uint8List Function(), bool)>[];
       for (final (page, key) in pages) {
         if (key == null) {
           final text = diagTime('encodePage ${page.items.length} items', () => encodePage(page));
@@ -1601,17 +1601,6 @@ class NotebookNotifier extends Notifier<NotebookState> {
         }
       }
       await _store.saveNotebook(nb);
-      diagTime('library.notebookSaved cover=$cover', () => _library.notebookSaved(nb, allPages, sealed, cover: cover));
-      _changes.changed(nb.id);
-      // Version history: the page as it is now, at most every 10 minutes.
-      for (final (pageId, bytes, isSealed) in kept) {
-        await _versions.keepWhileEditing(nb.id, pageId, bytes, sealed: isSealed);
-      }
-      if (ref.mounted && _dirtyPages.isEmpty && !_metaDirty) {
-        state = state.copyWith(saveStatus: SaveStatus.saved);
-      }
-      // Everything is in its page: the journal isn't needed (crash recovery).
-      if (_dirtyPages.isEmpty && !_metaDirty) await _journal.clear(nb.id);
     } catch (e, st) {
       debugPrint('Autosave failed: $e\n$st');
       if (ref.mounted) {
@@ -1620,6 +1609,40 @@ class NotebookNotifier extends Notifier<NotebookState> {
         state = state.copyWith(saveStatus: SaveStatus.failed);
         _saveTimer = Timer(const Duration(seconds: 2), flush);
       }
+      return;
+    }
+    // The pages are on the disk. Nothing after this makes the save fail:
+    // it would be retried every 2 s for good, and sync and the journal
+    // would never hear of it.
+    _afterSave('cover', () => diagTime('library.notebookSaved cover=$cover', () => _library.notebookSaved(nb, allPages, sealed, cover: cover)));
+    _afterSave('sync', () => _changes.changed(nb.id));
+    try {
+      // Version history: the page as it is now, at most every 10 minutes.
+      for (final (pageId, bytes, isSealed) in kept) {
+        await _versions.keepWhileEditing(nb.id, pageId, bytes, sealed: isSealed);
+      }
+    } catch (e, st) {
+      debugPrint('After a save, version history failed: $e\n$st');
+    }
+    if (ref.mounted && _dirtyPages.isEmpty && !_metaDirty) {
+      state = state.copyWith(saveStatus: SaveStatus.saved);
+    }
+    // Everything is in its page: the journal isn't needed (crash recovery).
+    if (_dirtyPages.isEmpty && !_metaDirty) {
+      try {
+        await _journal.clear(nb.id);
+      } catch (e, st) {
+        debugPrint('After a save, clearing the journal failed: $e\n$st');
+      }
+    }
+  }
+
+  /// A step after a save that mustn't fail it (see [_write]).
+  static void _afterSave(String what, void Function() step) {
+    try {
+      step();
+    } catch (e, st) {
+      debugPrint('After a save, $what failed: $e\n$st');
     }
   }
 
@@ -1734,6 +1757,10 @@ class NotebookNotifier extends Notifier<NotebookState> {
       if (_sealed.containsKey(p.id)) continue;
       final key = _keyFor(p.id);
       if (key == null) continue;
+      // Versions kept before it had a password are sealed too (on the
+      // queue, after any save still writing one in the clear). Done on every
+      // lock, so one left behind by a crash is sealed the next time.
+      await _queue.run(() => _versions.sealClear(id, p.id, (clear) => _crypto.sealBytes(key, clear)));
       pictures.addAll(_assetsOn(p.page));
       _sealed[p.id] = await _crypto.seal(key, encodePage(p.page));
       _replacePage(p.id, BoardPage(id: p.id, locked: true));
@@ -1743,6 +1770,17 @@ class NotebookNotifier extends Notifier<NotebookState> {
     _notebookKey = null;
     _pageKeys.clear();
     _lockChanged();
+  }
+
+  /// [sealed] opened with [key], or null if another key sealed it.
+  Future<Uint8List?> _openWith(Uint8List key, Uint8List sealed) async {
+    try {
+      return await _crypto.unsealBytes(key, sealed);
+    } on SecretBoxAuthenticationError {
+      return null;
+    } on FormatException {
+      return null;
+    }
   }
 
   /// Removes the page's own password (it must be unlocked).
@@ -1756,6 +1794,11 @@ class NotebookNotifier extends Notifier<NotebookState> {
     _dirtyPages.add(pageId);
     // The page is rewritten first; lock.json loses the entry only after.
     await flush();
+    // Its versions open with it, so they stay readable once the key is
+    // gone (unless the notebook's password still covers the page).
+    if (old != null && _lock.entryFor(pageId) == null) {
+      await _queue.run(() => _versions.openSealed(id, pageId, (sealed) => _openWith(old, sealed)));
+    }
     await _rewriteAssets([page], oldKeys: [?old]);
     await _queue.run(() => _store.saveLock(id, _lock.isEmpty ? null : _lock.toJson()));
     _lockChanged();
@@ -1777,6 +1820,11 @@ class NotebookNotifier extends Notifier<NotebookState> {
     _dirtyPages.addAll([for (final p in uncovered) p.id]);
     _metaDirty = true;
     await flush();
+    await _queue.run(() async {
+      for (final p in uncovered) {
+        await _versions.openSealed(id, p.id, (sealed) => _openWith(old, sealed));
+      }
+    });
     await _rewriteAssets(uncovered, oldKeys: [old]);
     await _queue.run(() => _store.saveLock(id, _lock.isEmpty ? null : _lock.toJson()));
     _lockChanged();

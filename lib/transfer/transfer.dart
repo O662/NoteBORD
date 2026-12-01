@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -7,6 +8,7 @@ import 'package:flutter/painting.dart' show Offset, Size;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 
+import '../board/codec.dart';
 import '../board/ids.dart';
 import '../board/model.dart';
 import '../board/store.dart';
@@ -17,6 +19,8 @@ import '../office/office_reader.dart';
 import '../office/office_render.dart';
 import '../recognition/handwriting_index.dart';
 import '../state/assets.dart';
+import '../state/changes.dart' show versionStoreProvider;
+import '../sync/versions.dart';
 import '../study/study_state.dart';
 import '../state/notebook.dart';
 import '../state/office_docs.dart';
@@ -376,10 +380,37 @@ class Transfers {
     if (ref.exists(notebookProvider(id))) await ref.read(notebookProvider(id).notifier).flush();
     await ref.read(writeQueueProvider).idle;
     await ref.read(handwritingIndexProvider).forgetNotebook(id);
-    await importBoardFile(_store, bytes, folder: have.folder, now: _now, replace: id, pinned: have.pinned, saveTo: have.saveTo);
+    // On the write queue: nothing is saved or synced into the notebook
+    // while its pages are kept and it is replaced.
+    final versions = ref.read(versionStoreProvider);
+    await ref.read(writeQueueProvider).run(() async {
+      await _keepPages(versions, id);
+      await importBoardFile(_store, bytes, folder: have.folder, now: _now, replace: id, pinned: have.pinned, saveTo: have.saveTo);
+    });
     await ref.read(libraryProvider.notifier).addFromStore(id);
     ref.read(studyProvider.notifier).forget(id);
     ref.invalidate(loadedNotebookProvider(id));
+  }
+
+  /// Keeps each page of notebook [id] in version history as it is now, so
+  /// a page replaced by an import can be brought back (sealed, for a page
+  /// with a password).
+  Future<void> _keepPages(VersionStore versions, String id) async {
+    final LoadedNotebook? loaded;
+    try {
+      loaded = await _store.loadNotebook(id);
+    } on DamagedNotebook {
+      return; // Replacing it is how it's mended; its versions are already kept.
+    }
+    if (loaded == null) return;
+    for (final page in loaded.pages) {
+      final sealed = loaded.sealed[page.id];
+      if (sealed != null) {
+        await versions.keep(id, page.id, sealed, reason: VersionReason.imported, sealed: true);
+      } else if (page.items.isNotEmpty) {
+        await versions.keep(id, page.id, Uint8List.fromList(utf8.encode(encodePage(page))), reason: VersionReason.imported);
+      }
+    }
   }
 
   /// Pages (one per PDF page or picture) and the files they use.

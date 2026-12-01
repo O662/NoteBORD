@@ -208,14 +208,48 @@ Future<ImportedBoard> importBoardFile(
     }
   }
 
+  // [id] is where the files are written. A replacement is written beside
+  // the notebook it replaces and put in its place at the end, so a failure
+  // part way leaves that notebook as it was.
   final String id;
+  final String notebookId;
   if (replace != null) {
-    id = replace;
-    await store.deleteNotebook(id);
+    notebookId = replace;
+    id = BoardStore.stagingId(replace);
+    await store.deleteNotebook(id); // One left by an import that failed.
   } else {
     final taken = await store.listNotebookIds();
-    id = _notebookIdPattern.hasMatch(source.id) && !taken.contains(source.id) ? source.id : newId('nb', now: now);
+    id = notebookId = _notebookIdPattern.hasMatch(source.id) && !taken.contains(source.id) ? source.id : newId('nb', now: now);
   }
+  try {
+    return await _write(store, byName, source, lock,
+        id: id, notebookId: notebookId, folder: folder, now: now, replace: replace != null, pinned: pinned, saveTo: saveTo);
+  } catch (_) {
+    if (replace != null) {
+      try {
+        await store.deleteNotebook(id);
+      } on Object {
+        // Removed at the next start (BoardStore.recoverReplaces).
+      }
+    }
+    rethrow;
+  }
+}
+
+Future<ImportedBoard> _write(
+  BoardStore store,
+  Map<String, ArchiveFile> byName,
+  Notebook source,
+  Json? lock, {
+  required String id,
+  required String notebookId,
+  required List<String> folder,
+  required DateTime now,
+  required bool replace,
+  required bool pinned,
+  required String? saveTo,
+}) async {
+  Uint8List? read(String name) => byName[name]?.readBytes();
   final pageIds = <String>[];
   var unreadable = 0;
   for (final pageId in source.pageIds) {
@@ -268,7 +302,7 @@ Future<ImportedBoard> importBoardFile(
 
   // notebook.json last, so the library never lists a half-written notebook.
   final notebook = Notebook(
-    id: id,
+    id: notebookId,
     title: source.title,
     folderPath: [...folder],
     coverColor: source.coverColor,
@@ -283,7 +317,11 @@ Future<ImportedBoard> importBoardFile(
     extra: source.extra,
     extraDefaults: source.extraDefaults,
   );
-  await store.saveNotebook(notebook);
+  if (replace) {
+    await store.replaceNotebook(notebook, id);
+  } else {
+    await store.saveNotebook(notebook);
+  }
 
   // How well its flashcards are known (after notebook.json: it's only kept
   // for a notebook that exists).
@@ -291,7 +329,7 @@ Future<ImportedBoard> importBoardFile(
   if (studyBytes != null && studyBytes.length < 16 * 1024 * 1024) {
     try {
       final json = jsonDecode(utf8.decode(studyBytes));
-      if (json is Map && json['cards'] is Map) await store.saveStudy(id, json.cast<String, dynamic>());
+      if (json is Map && json['cards'] is Map) await store.saveStudy(notebookId, json.cast<String, dynamic>());
     } on Object {
       // A damaged study.json only means the cards start again as new.
     }
@@ -311,10 +349,10 @@ Future<ImportedBoard> importBoardFile(
         for (final p in pageIds)
           if (byName['pages/$p.json'] != null) p,
       });
-      if (kept != null) await store.saveRecognition(id, kept);
+      if (kept != null) await store.saveRecognition(notebookId, kept);
     }
   }
-  return ImportedBoard(id, unreadablePages: unreadable);
+  return ImportedBoard(notebookId, unreadablePages: unreadable);
 }
 
 /// [json] (a study.json) with only the cards in [cardIds] (all of them with

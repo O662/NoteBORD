@@ -42,6 +42,7 @@ String versionReason(PageVersion v) => switch (v.reason) {
       VersionReason.edit => 'While writing',
       VersionReason.sync => v.device == null ? 'Before changes from another device' : 'Before changes from ${v.device}',
       VersionReason.restore => 'Before an earlier version was restored',
+      VersionReason.imported => 'Before a board file replaced the notebook',
       VersionReason.remote => v.device == null ? 'Another device’s version' : '${v.device}’s version',
     };
 
@@ -140,6 +141,7 @@ class _VersionHistoryState extends ConsumerState<VersionHistoryScreen> {
     return switch (v.reason) {
       VersionReason.sync || VersionReason.remote => [versionReason(v), ?changes].join(' · '),
       VersionReason.restore => [ 'Before a restore', ?changes].join(' · '),
+      VersionReason.imported => [ 'Before an import', ?changes].join(' · '),
       VersionReason.edit => changes ?? '…',
     };
   }

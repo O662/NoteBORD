@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart' show SecretBoxAuthenticationError;
 import 'package:endless/board/codec.dart';
@@ -7,6 +8,7 @@ import 'package:endless/board/store.dart';
 import 'package:endless/library/library.dart';
 import 'package:endless/state/biometric.dart';
 import 'package:endless/state/notebook.dart';
+import 'package:endless/sync/versions.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -97,6 +99,71 @@ void main() {
       expect(store.locks.containsKey('nb_sample'), isFalse);
       expect(bio.saved, isEmpty);
       expect(decodePage(store.pages['nb_sample']!['pg_03']!).locked, isFalse);
+    });
+
+    testWidgets('a page password seals its earlier versions; taking it off opens them again', (tester) async {
+      final store = storeWith(sampleNotebook());
+      final c = await _open(store, 'nb_sample');
+      final n = c.read(notebookProvider('nb_sample').notifier);
+      Map<String, Uint8List> files() => {...?store.versions['nb_sample']?['pg_03']}..remove(VersionStore.namesFile);
+
+      // Kept in the clear while writing, before there was a password.
+      n.addStroke('pg_03', strokeFrom(const [Offset(0, 0), Offset(10, 10)]));
+      await n.flush();
+      final before = await n.versionsOf('pg_03');
+      expect(before, isNotEmpty);
+      expect(before.any((v) => v.sealed), isFalse);
+      await n.nameVersion('pg_03', before.first, 'Before the midterm');
+
+      await n.lockPage('pg_03', 'momentum42');
+      expect(files().keys, everyElement(endsWith('.json.enc')));
+      for (final bytes in files().values) {
+        expect(utf8.decode(bytes, allowMalformed: true), isNot(contains('pg_03')));
+      }
+      final sealed = await n.versionsOf('pg_03');
+      expect(sealed, hasLength(before.length));
+      expect(sealed.where((v) => v.label == 'Before the midterm'), hasLength(1));
+      // Still readable with the password.
+      expect(await n.unlock('pg_03', 'momentum42'), isTrue);
+      expect((await n.loadVersion('pg_03', sealed.first))!.items, isNotEmpty);
+
+      // One left in the clear (a crash part way) is sealed the next time it locks.
+      store.versions['nb_sample']!['pg_03']!['1000-edit.json'] = Uint8List.fromList(utf8.encode(store.pages['nb_sample']!['pg_01']!));
+      await n.lockNow();
+      expect(files().keys, everyElement(endsWith('.json.enc')));
+
+      expect(await n.unlock('pg_03', 'momentum42'), isTrue);
+      await n.removePageLock('pg_03');
+      expect(files().keys, everyElement(isNot(endsWith('.enc'))));
+      final open = await n.versionsOf('pg_03');
+      expect(open, hasLength(before.length + 1));
+      expect(open.where((v) => v.label == 'Before the midterm'), hasLength(1));
+      expect((await n.loadVersion('pg_03', open.first))!.items, isNotEmpty);
+    });
+
+    testWidgets('a notebook password seals every page’s earlier versions', (tester) async {
+      final store = storeWith(sampleNotebook());
+      final c = await _open(store, 'nb_sample');
+      final n = c.read(notebookProvider('nb_sample').notifier);
+      List<String> names() => [
+            for (final page in (store.versions['nb_sample'] ?? const {}).values) ...page.keys,
+          ];
+      for (final pageId in ['pg_01', 'pg_03']) {
+        n.addStroke(pageId, strokeFrom(const [Offset(0, 0), Offset(10, 10)]));
+      }
+      await n.flush();
+      final clear = names();
+      expect(clear, hasLength(2));
+
+      // Locking writes every page (the other two get a first version, sealed).
+      await n.lockNotebook('whole-book');
+      expect(names(), containsAll([for (final name in clear) '$name.enc']));
+      expect(names(), everyElement(endsWith('.json.enc')));
+
+      expect(await n.unlock('pg_01', 'whole-book'), isTrue);
+      await n.removeNotebookLock();
+      expect(names(), containsAll(clear));
+      expect(names(), everyElement(isNot(endsWith('.enc'))));
     });
 
     testWidgets('reopening a notebook keeps locked pages sealed', (tester) async {

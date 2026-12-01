@@ -127,6 +127,27 @@ void main() {
       expect(loaded.pages.every((p) => p.items.isEmpty), isTrue);
     });
 
+    test('a damaged page file fails the load with DamagedNotebook, and is left as it is', () async {
+      final sample = sampleNotebook();
+      for (final p in sample.pages) {
+        await store.savePage('nb_sample', p);
+      }
+      await store.saveNotebook(sample.notebook);
+      final file = File('${dir.path}/notebooks/nb_sample.board/pages/pg_03.json');
+      Matcher damaged(String pageId) => throwsA(isA<DamagedNotebook>().having((e) => e.pageId, 'pageId', pageId));
+
+      // Cut short, as a full disk or an interrupted copy leaves it.
+      file.writeAsStringSync('{"id": "pg_03", "ite');
+      await expectLater(store.loadNotebook('nb_sample'), damaged('pg_03'));
+      // Not UTF-8 at all.
+      file.writeAsBytesSync([0x7b, 0xff, 0xfe, 0x7d]);
+      await expectLater(store.loadNotebook('nb_sample'), damaged('pg_03'));
+      // JSON, but not a page's.
+      file.writeAsStringSync('[1, 2]');
+      await expectLater(store.loadNotebook('nb_sample'), damaged('pg_03'));
+      expect(file.readAsStringSync(), '[1, 2]');
+    });
+
     test('settings round trip', () async {
       expect(await store.loadSettings(), isNull);
       await store.saveSettings({'tool': 'marker'});

@@ -8,11 +8,13 @@ import 'package:endless/board/model.dart';
 import 'package:endless/board/store.dart';
 import 'package:endless/library/library.dart';
 import 'package:endless/sync/cloud.dart';
+import 'package:endless/sync/versions.dart';
 import 'package:endless/transfer/board_file.dart';
 import 'package:endless/transfer/files.dart';
 import 'package:endless/transfer/incoming.dart';
 import 'package:endless/transfer/share.dart';
 import 'package:endless/transfer/transfer.dart';
+import 'package:endless/state/changes.dart' show versionStoreProvider;
 import 'package:endless/state/notebook.dart';
 import 'package:endless/transfer/pdf_import.dart';
 import 'package:endless/ui/canvas/canvas_screen.dart';
@@ -545,6 +547,9 @@ void main() {
         expect(entry.pageCount, 3);
         expect(await store.listAssets('nb_sample'), isNot(contains('old.png')));
         expect(find.text('Replaced “Physics — backup”'), findsWidgets);
+        // The pages as they were are in version history, to bring back.
+        final kept = await c.read(versionStoreProvider).list('nb_sample', 'pg_03');
+        expect(kept.where((v) => v.reason == VersionReason.imported), hasLength(1));
       });
 
       testWidgets('replacing the notebook that’s open shows what came in', (tester) async {

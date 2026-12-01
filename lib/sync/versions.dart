@@ -10,8 +10,8 @@ import 'stamps.dart';
 // with the page's key) on a page with a password.
 //
 // One is kept while you write (at most every 10 minutes), one before sync
-// changes the page with another device's changes, and one before a
-// restore. Older ones are thinned out: everything from the last hour, one
+// changes the page with another device's changes, one before a restore,
+// and one before a board file is imported over the notebook. Older ones are thinned out: everything from the last hour, one
 // per 10 minutes for a day, one per day after that, and never more than
 // [VersionStore.maxPerPage].
 //
@@ -25,6 +25,10 @@ enum VersionReason {
   edit,
   sync,
   restore,
+
+  /// Kept before a board file was imported over the notebook (Import ›
+  /// Replace), so each page can be brought back.
+  imported,
 
   /// Another device's version of a page changed on both (Update 04, a page
   /// to check): kept so either side can be chosen.
@@ -125,6 +129,53 @@ class VersionStore {
   }
 
   Future<Uint8List?> load(String notebookId, String pageId, String name) => store.loadVersion(notebookId, pageId, name);
+
+  /// Seals every version of the page still kept in the clear with [seal]
+  /// (the page has a password now: what it said before mustn't stay
+  /// readable on the disk). Named versions keep their names.
+  Future<void> sealClear(String notebookId, String pageId, Future<Uint8List> Function(Uint8List clear) seal) =>
+      _convert(notebookId, pageId, seal, sealed: false);
+
+  /// Opens every sealed version of the page that [open] can (its password
+  /// was taken off, so its key is about to be forgotten); [open] returns
+  /// null for one sealed with another key, which stays as it is.
+  Future<void> openSealed(String notebookId, String pageId, Future<Uint8List?> Function(Uint8List sealed) open) =>
+      _convert(notebookId, pageId, open, sealed: true);
+
+  /// Rewrites the page's versions that are [sealed] (or clear) the other
+  /// way, with [convert].
+  Future<void> _convert(
+    String notebookId,
+    String pageId,
+    Future<Uint8List?> Function(Uint8List bytes) convert, {
+    required bool sealed,
+  }) async {
+    final labels = await _labels(notebookId, pageId);
+    var relabelled = false;
+    var changed = false;
+    for (final v in await list(notebookId, pageId)) {
+      if (v.sealed != sealed) continue;
+      final bytes = await load(notebookId, pageId, v.name);
+      if (bytes == null) continue;
+      final out = await convert(bytes);
+      if (out == null) continue;
+      final name = sealed ? v.name.substring(0, v.name.length - '.enc'.length) : '${v.name}.enc';
+      // The new file first: a crash in between leaves both (the next pass
+      // finishes it), never neither.
+      await store.saveVersion(notebookId, pageId, name, out);
+      await store.deleteVersion(notebookId, pageId, v.name);
+      changed = true;
+      if (labels.remove(v.name) case final label?) {
+        labels[name] = label;
+        relabelled = true;
+      }
+    }
+    if (relabelled) {
+      await store.saveVersion(notebookId, pageId, namesFile, Uint8List.fromList(utf8.encode(jsonEncode(labels))));
+    }
+    // The newest version's bytes changed: [keep] reads them again.
+    if (changed) _lastHash.remove('$notebookId/$pageId');
+  }
 
   /// Keeps [bytes] as a version of the page, unless it's the same as the
   /// newest one kept. Returns the version's file name (the newest one's,

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../board/store.dart' show DamagedNotebook;
 import '../canvas/pane.dart';
 import '../library/library.dart';
 import '../state/notebook.dart';
@@ -217,16 +218,19 @@ class _NotebookGateState extends ConsumerState<NotebookGate> {
               return widget.builder(context);
             },
             loading: () => ColoredBox(color: context.colors.bg),
-            error: (e, _) => _Missing(compact: widget.compact),
+            error: (e, _) => _Missing(compact: widget.compact, damaged: e is DamagedNotebook),
           );
         }),
       );
 }
 
 class _Missing extends StatelessWidget {
-  const _Missing({required this.compact});
+  const _Missing({required this.compact, this.damaged = false});
 
   final bool compact;
+
+  /// A page file can't be read (not deleted).
+  final bool damaged;
 
   @override
   Widget build(BuildContext context) {
@@ -237,7 +241,12 @@ class _Missing extends StatelessWidget {
           'This notebook couldn’t be opened',
           style: TextStyle(fontFamily: FontFamilies.serif, fontSize: 28, color: c.text),
         ),
-        Text('It may have been deleted on another device.', style: TextStyle(fontSize: 15, color: c.textMuted)),
+        Text(
+          damaged
+              ? 'One of its pages is damaged. Nothing in it has been changed.'
+              : 'It may have been deleted on another device.',
+          style: TextStyle(fontSize: 15, color: c.textMuted),
+        ),
         if (!compact) SecondaryButton(label: 'Back to library', onPressed: () => context.go(Routes.all)),
       ]),
     );

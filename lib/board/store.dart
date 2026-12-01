@@ -23,6 +23,34 @@ class LoadedNotebook {
   final Json? lock;
 }
 
+/// A notebook with a page file that can't be read: damaged on the disk, or
+/// cut short by a full disk or an interrupted copy. Loading it fails rather
+/// than showing the page empty, since a save or a sync would then write the
+/// empty page over what's left of it (and sync would take its items off
+/// every other device too).
+class DamagedNotebook implements Exception {
+  const DamagedNotebook(this.notebookId, this.pageId, this.cause);
+
+  final String notebookId;
+  final String pageId;
+  final Object cause;
+
+  @override
+  String toString() => 'Notebook $notebookId: page $pageId can’t be read ($cause)';
+}
+
+/// [source] as a page of notebook [notebookId], or [DamagedNotebook].
+BoardPage _decodePageOf(String notebookId, String pageId, String Function() source) {
+  try {
+    return decodePage(source());
+  } on FormatException catch (e) {
+    throw DamagedNotebook(notebookId, pageId, e);
+  } on TypeError catch (e) {
+    // JSON, but not a page's: a field missing or of the wrong kind.
+    throw DamagedNotebook(notebookId, pageId, e);
+  }
+}
+
 /// Local-first storage. Each notebook is a `.board` package laid out as a
 /// folder (docs/BOARD_FORMAT.md), so exporting is just zipping the folder.
 ///
@@ -59,6 +87,8 @@ abstract class BoardStore {
 
   /// notebook.json only, for listing without reading pages.
   Future<Notebook?> loadNotebookMeta(String id);
+
+  /// Throws [DamagedNotebook] if a page file can't be read.
   Future<LoadedNotebook?> loadNotebook(String id);
   Future<void> saveNotebook(Notebook notebook);
 
@@ -76,6 +106,23 @@ abstract class BoardStore {
 
   /// Removes the whole package. Used by "Delete forever".
   Future<void> deleteNotebook(String id);
+
+  /// The id a replacement for notebook [id] is written under (pages, assets
+  /// and lock.json) before [replaceNotebook] puts it in place. Never listed
+  /// by [listNotebookIds].
+  static String stagingId(String id) => '$id$_staging';
+  static const _staging = '.import';
+
+  /// Puts the package written under [stagingId] in place of notebook
+  /// [notebook]'s, with [notebook] as its notebook.json. The old package
+  /// goes, but its version history stays. Until the swap the old one is
+  /// untouched, and the notebook is never missing from [listNotebookIds]
+  /// (sync would take it for deleted here).
+  Future<void> replaceNotebook(Notebook notebook, String stagingId);
+
+  /// Finishes or undoes a [replaceNotebook] that a crash stopped part way,
+  /// and removes replacements never put in place. Run at start.
+  Future<void> recoverReplaces();
 
   /// File names in the package's `assets/` folder.
   Future<List<String>> listAssets(String notebookId);
@@ -155,7 +202,11 @@ class FileBoardStore implements BoardStore {
 
   Directory get _notebooks => Directory(p.join(root.path, 'notebooks'));
   Directory get _templates => Directory(p.join(root.path, 'templates'));
-  Directory _notebookDir(String id) => Directory(p.join(_notebooks.path, '$id.board'));
+  /// `<id>.board`; a replacement being written is `<id>.board.import`, and
+  /// the package it replaces is `<id>.board.old` for a moment.
+  Directory _notebookDir(String id) => id.endsWith(BoardStore._staging)
+      ? Directory(p.join(_notebooks.path, '${id.substring(0, id.length - BoardStore._staging.length)}.board${BoardStore._staging}'))
+      : Directory(p.join(_notebooks.path, '$id.board'));
   File _pageFile(String nb, String page) => File(p.join(_notebookDir(nb).path, 'pages', '$page.json'));
   File _sealedFile(String nb, String page) => File(p.join(_notebookDir(nb).path, 'pages', '$page.json.enc'));
   File _lockFile(String nb) => File(p.join(_notebookDir(nb).path, 'lock.json'));
@@ -205,10 +256,66 @@ class FileBoardStore implements BoardStore {
   @override
   Future<List<String>> listNotebookIds() async {
     if (!await _notebooks.exists()) return [];
-    return [
+    final names = {
       await for (final e in _notebooks.list())
-        if (e is Directory && e.path.endsWith('.board')) p.basenameWithoutExtension(e.path),
+        if (e is Directory) p.basename(e.path),
+    };
+    return [
+      for (final n in names)
+        if (n.endsWith('.board'))
+          n.substring(0, n.length - '.board'.length)
+        // Between a replace's two renames the notebook is only `.old`: it's
+        // still here.
+        else if (n.endsWith(_old) && !names.contains(n.substring(0, n.length - '.old'.length)))
+          n.substring(0, n.length - _old.length),
     ];
+  }
+
+  static const _old = '.board.old';
+
+  @override
+  Future<void> replaceNotebook(Notebook notebook, String stagingId) async {
+    final staged = _notebookDir(stagingId);
+    await _writeAtomic(File(p.join(staged.path, 'notebook.json')), encodeNotebook(notebook));
+    final target = _notebookDir(notebook.id);
+    final old = Directory('${target.path}.old');
+    await _deleteDirIfExists(old);
+    if (await target.exists()) await target.rename(old.path);
+    try {
+      await staged.rename(target.path);
+    } catch (_) {
+      // Put the old one back (on Windows a file in use can stop a rename).
+      if (await old.exists() && !await target.exists()) await old.rename(target.path);
+      rethrow;
+    }
+    await _deleteDirIfExists(old);
+  }
+
+  @override
+  Future<void> recoverReplaces() async {
+    if (!await _notebooks.exists()) return;
+    // Listed first: renaming while listing may skip or repeat an entry.
+    final dirs = [
+      await for (final e in _notebooks.list())
+        if (e is Directory) e,
+    ];
+    for (final e in dirs) {
+      final path = e.path;
+      if (path.endsWith(_old)) {
+        final target = Directory(path.substring(0, path.length - '.old'.length));
+        if (await target.exists()) {
+          await _deleteDirIfExists(e); // The swap was done; only the delete wasn't.
+        } else {
+          await e.rename(target.path); // Stopped between the renames: the old one comes back.
+        }
+      } else if (path.endsWith('.board${BoardStore._staging}')) {
+        await _deleteDirIfExists(e); // Never put in place.
+      }
+    }
+  }
+
+  static Future<void> _deleteDirIfExists(Directory d) async {
+    if (await d.exists()) await d.delete(recursive: true);
   }
 
   @override
@@ -243,7 +350,13 @@ class FileBoardStore implements BoardStore {
       }
       final f = _pageFile(id, pageId);
       // A page listed but never written (crash before its first save) loads empty.
-      pages.add(await f.exists() ? decodePage(await f.readAsString()) : BoardPage(id: pageId));
+      if (!await f.exists()) {
+        pages.add(BoardPage(id: pageId));
+        continue;
+      }
+      // Bytes, so text that isn't UTF-8 is a FormatException too.
+      final bytes = await f.readAsBytes();
+      pages.add(_decodePageOf(id, pageId, () => utf8.decode(bytes)));
     }
     return LoadedNotebook(notebook, pages, sealed: sealed, lock: await _readJson(_lockFile(id)));
   }
@@ -545,7 +658,7 @@ class MemoryBoardStore implements BoardStore {
         list.add(BoardPage(id: pid, locked: true));
       } else {
         final src = pages[id]?[pid];
-        list.add(src == null ? BoardPage(id: pid) : decodePage(src));
+        list.add(src == null ? BoardPage(id: pid) : _decodePageOf(id, pid, () => src));
       }
     }
     return LoadedNotebook(nb, list, sealed: sealed, lock: locks[id] == null ? null : _copy(locks[id]!));
@@ -594,6 +707,34 @@ class MemoryBoardStore implements BoardStore {
     recognition.remove(id);
     study.remove(id);
     versions.remove(id);
+  }
+
+  @override
+  Future<void> replaceNotebook(Notebook notebook, String stagingId) async {
+    final id = notebook.id;
+    void move<T>(Map<String, T> m) {
+      final staged = m.remove(stagingId);
+      if (staged == null) {
+        m.remove(id);
+      } else {
+        m[id] = staged;
+      }
+    }
+
+    move(pages);
+    move(sealedPages);
+    move(locks);
+    move(assets);
+    recognition.remove(id);
+    study.remove(id);
+    notebooks[id] = encodeNotebook(notebook);
+  }
+
+  @override
+  Future<void> recoverReplaces() async {
+    for (final m in <Map<String, Object?>>[pages, sealedPages, locks, assets]) {
+      m.removeWhere((k, _) => k.endsWith(BoardStore._staging));
+    }
   }
 
   @override

@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_riverpod/misc.dart' show Override;
 
 import '../board/store.dart';
@@ -22,6 +23,13 @@ Future<List<Override>> bootstrap(BoardStore store, {IndexDb? index, DateTime Fun
   final json = await store.loadSettings();
   final settings = json == null ? AppSettings() : AppSettings.fromJson(json);
   final db = index ?? IndexDb.memory();
+  // A board file import that replaced a notebook and was stopped by a crash
+  // (before the library is read, so the notebook is there).
+  try {
+    await store.recoverReplaces();
+  } catch (e, st) {
+    debugPrint('Finishing an interrupted import failed: $e\n$st');
+  }
   final library = await loadLibrary(store, db, clock().toUtc());
   final templates = await loadUserTemplates(store);
   final hand = MyHandwriting.fromJson(await store.loadHandwriting());

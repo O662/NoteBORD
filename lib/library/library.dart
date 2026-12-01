@@ -583,7 +583,17 @@ Future<LibraryState> loadLibrary(BoardStore store, IndexDb index, DateTime now) 
         !previous.updatedAt.isAtSameMomentAs(meta.updatedAt) ||
         previous.pageCount != meta.pageIds.length ||
         previous.locked != meta.locked) {
-      final loaded = await store.loadNotebook(id);
+      final LoadedNotebook? loaded;
+      try {
+        loaded = await store.loadNotebook(id);
+      } on DamagedNotebook catch (e) {
+        // One damaged page mustn't keep the app from starting: list the
+        // notebook from its notebook.json (opening it says what's wrong).
+        // Its index row isn't updated, so the next start tries again.
+        debugPrint('$e');
+        entries.add(previous?.withMeta(meta) ?? NotebookEntry.fromLoaded(LoadedNotebook(meta, const [])));
+        continue;
+      }
       if (loaded == null) continue;
       entry = NotebookEntry.fromLoaded(loaded, previous: previous);
     } else {

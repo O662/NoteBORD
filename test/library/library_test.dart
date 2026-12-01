@@ -7,6 +7,7 @@ import 'package:endless/library/thumbs.dart';
 import 'package:endless/templates/templates.dart';
 import 'package:endless/theme/tokens.g.dart' as tokens;
 import 'package:endless/ui/library/format.dart';
+import 'package:endless/ui/routes.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -20,6 +21,37 @@ Future<ProviderContainer> _library(MemoryBoardStore store) async {
 }
 
 void main() {
+  group('a damaged page', () {
+    const cutShort = '{"id": "pg_02", "ite';
+
+    testWidgets('doesn’t keep the library from loading at startup', (tester) async {
+      final store = storeWith(sampleNotebook());
+      final other = addUntitled(store);
+      store.pages['nb_sample']!['pg_02'] = cutShort;
+      final db = IndexDb.memory();
+      addTearDown(db.close);
+
+      final lib = await loadLibrary(store, db, testNow.toUtc());
+      expect(lib.notebooks.map((e) => e.id), unorderedEquals(['nb_sample', other]));
+      expect(lib.byId('nb_sample')!.title, 'Physics — Lecture notes');
+      expect(lib.byId('nb_sample')!.pageCount, 4);
+      // Nothing is written over it, and its row waits for the next start.
+      expect(store.pages['nb_sample']!['pg_02'], cutShort);
+      expect((await db.all()).map((e) => e.id), [other]);
+    });
+
+    testWidgets('opening it says a page is damaged, not that it was deleted', (tester) async {
+      final store = storeWith(sampleNotebook());
+      store.pages['nb_sample']!['pg_02'] = cutShort;
+      await pumpApp(tester, store: store, location: Routes.notebook('nb_sample'));
+      await tester.pumpAndSettle();
+      expect(find.text('This notebook couldn’t be opened'), findsOneWidget);
+      expect(find.text('One of its pages is damaged. Nothing in it has been changed.'), findsOneWidget);
+      expect(find.textContaining('deleted'), findsNothing);
+      expect(store.pages['nb_sample']!['pg_02'], cutShort);
+    });
+  });
+
   group('index', () {
     testWidgets('rows round trip, and startup refreshes them from the files', (tester) async {
       final store = storeWith(sampleNotebook());

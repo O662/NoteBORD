@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' show Color;
 
@@ -212,6 +213,90 @@ void main() {
       expect(((await store.loadStudy('nb_same'))?['cards'] as Map?)?.keys ?? const [], isNot(contains('fc_old')));
     });
 
+    test('replace keeps the notebook’s version history', () async {
+      final bytes = await exportBoardFile(await withPages(['pg_1'], title: 'Backup'), 'nb_same');
+      final store = await withPages(['pg_1', 'pg_3']);
+      final version = Uint8List.fromList(utf8.encode(store.pages['nb_same']!['pg_3']!));
+      store.versions['nb_same'] = {'pg_3': {'1000-edit.json': version}};
+
+      await importBoardFile(store, bytes, folder: const [], now: testNow, replace: 'nb_same');
+      expect(store.versions['nb_same']!['pg_3']!['1000-edit.json'], version);
+      expect(store.pages.keys, ['nb_same'], reason: 'nothing left under the staging id');
+    });
+
+    test('replace: a failure part way leaves the notebook as it was', () async {
+      final file = await withPages(['pg_1', 'pg_2'], title: 'Backup');
+      await file.saveAsset('nb_same', 'big.png', Uint8List.fromList([1, 2]));
+      final bytes = await exportBoardFile(file, 'nb_same');
+      final store = _FailingAssets();
+      for (final p in ['pg_1', 'pg_3']) {
+        await store.savePage('nb_same', BoardPage(id: p, items: [
+          TextItem(id: 't_$p', x: 0, y: 0, z: 1, createdAt: testNow, wrap: 200, text: 'Physics $p', color: const Color(0xFF1E1C19)),
+        ]));
+      }
+      await store.saveNotebook(Notebook(id: 'nb_same', title: 'Physics', createdAt: testNow, updatedAt: testNow, pageIds: ['pg_1', 'pg_3']));
+      store.versions['nb_same'] = {'pg_3': {'1000-edit.json': Uint8List.fromList([7])}};
+
+      await expectLater(
+        importBoardFile(store, bytes, folder: const [], now: testNow, replace: 'nb_same'),
+        throwsA(isA<FileSystemException>()),
+      );
+      final after = (await store.loadNotebook('nb_same'))!;
+      expect(after.notebook.title, 'Physics');
+      expect([for (final p in after.pages) (p.items.single as TextItem).text], ['Physics pg_1', 'Physics pg_3']);
+      expect(store.versions['nb_same']!['pg_3'], isNotEmpty);
+      expect(store.pages.keys, ['nb_same'], reason: 'the half-written replacement is gone');
+    });
+
+    group('on the disk', () {
+      late Directory dir;
+      late FileBoardStore store;
+
+      setUp(() async {
+        dir = await Directory.systemTemp.createTemp('endless_replace');
+        store = FileBoardStore(dir);
+      });
+      tearDown(() => dir.delete(recursive: true));
+
+      Directory folder(String name) => Directory('${dir.path}/notebooks/$name');
+
+      test('replace swaps the package in and leaves nothing behind', () async {
+        final bytes = await exportBoardFile(await withPages(['pg_1', 'pg_2'], title: 'Backup'), 'nb_same');
+        await store.savePage('nb_same', BoardPage(id: 'pg_9'));
+        await store.saveNotebook(Notebook(id: 'nb_same', title: 'Physics', createdAt: testNow, updatedAt: testNow, pageIds: ['pg_9']));
+        await store.saveVersion('nb_same', 'pg_9', '1000-edit.json', Uint8List.fromList([7]));
+
+        await importBoardFile(store, bytes, folder: const [], now: testNow, replace: 'nb_same');
+        expect(await store.listNotebookIds(), ['nb_same']);
+        expect((await store.loadNotebook('nb_same'))!.notebook.title, 'Backup');
+        expect([for (final e in folder('').listSync()) e.uri.pathSegments.where((s) => s.isNotEmpty).last], ['nb_same.board']);
+        expect(File('${folder('nb_same.board').path}/pages/pg_9.json').existsSync(), isFalse);
+        expect(await store.listVersions('nb_same', 'pg_9'), ['1000-edit.json']);
+      });
+
+      test('a crash between the renames: still listed, and put back at the next start', () async {
+        await store.savePage('nb_same', BoardPage(id: 'pg_1'));
+        await store.saveNotebook(Notebook(id: 'nb_same', title: 'Physics', createdAt: testNow, updatedAt: testNow, pageIds: ['pg_1']));
+        await store.savePage(BoardStore.stagingId('nb_same'), BoardPage(id: 'pg_2'));
+        folder('nb_same.board').renameSync(folder('nb_same.board.old').path);
+
+        expect(await store.listNotebookIds(), ['nb_same'], reason: 'sync mustn’t take it for deleted here');
+        await store.recoverReplaces();
+        expect((await store.loadNotebook('nb_same'))!.notebook.title, 'Physics');
+        expect(folder('nb_same.board.old').existsSync(), isFalse);
+        expect(folder('nb_same.board.import').existsSync(), isFalse);
+      });
+
+      test('a crash after the swap: the old package is removed at the next start', () async {
+        await store.saveNotebook(Notebook(id: 'nb_same', title: 'New', createdAt: testNow, updatedAt: testNow, pageIds: const []));
+        folder('nb_same.board.old').createSync(recursive: true);
+        expect(await store.listNotebookIds(), ['nb_same']);
+        await store.recoverReplaces();
+        expect(folder('nb_same.board.old').existsSync(), isFalse);
+        expect((await store.loadNotebook('nb_same'))!.notebook.title, 'New');
+      });
+    });
+
     test('a damaged file changes nothing', () async {
       final store = await withPages(['pg_1']);
       final bad = ZipEncoder().encodeBytes(Archive()
@@ -224,4 +309,11 @@ void main() {
       expect((await store.loadNotebook('nb_same'))!.pages.single.items, hasLength(1));
     });
   });
+}
+
+/// A store whose disk fills up when a file is added.
+class _FailingAssets extends MemoryBoardStore {
+  @override
+  Future<void> saveAsset(String notebookId, String name, Uint8List bytes) async =>
+      throw const FileSystemException('No space left on device');
 }

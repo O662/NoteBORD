@@ -1,11 +1,15 @@
+import 'dart:io' show FileSystemException;
+import 'dart:typed_data';
 import 'dart:ui' show Color;
 
 import 'package:endless/board/codec.dart';
 import 'package:endless/board/model.dart';
 import 'package:endless/board/store.dart';
 import 'package:endless/library/library.dart';
+import 'package:endless/state/changes.dart';
 import 'package:endless/state/notebook.dart';
 import 'package:endless/state/settings.dart';
+import 'package:endless/sync/versions.dart';
 import 'package:endless/theme/tokens.g.dart' as tokens;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -201,6 +205,35 @@ void main() {
   });
 
   group('autosave', () {
+    testWidgets('a step after the pages are written can fail without the save failing', (tester) async {
+      final store = MemoryBoardStore();
+      final id = addUntitled(store);
+      final c = ProviderContainer(overrides: [
+        ...await testOverrides(store),
+        versionStoreProvider.overrideWithValue(_BrokenVersions(store)),
+      ]);
+      addTearDown(c.dispose);
+      c.listen(loadedNotebookProvider(id), (_, _) {});
+      await c.read(loadedNotebookProvider(id).future);
+      c.listen(notebookProvider(id), (_, _) {});
+      c.listen(libraryProvider, (_, _) {});
+      var synced = 0;
+      c.read(localChangesProvider).addListener(() => synced++);
+      final n = c.read(notebookProvider(id).notifier);
+      final pageId = c.read(notebookProvider(id)).pages.first.id;
+      store.pageWrites = 0;
+
+      n.addStroke(pageId, _line(10));
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(store.pageWrites, 1);
+      expect(c.read(notebookProvider(id)).saveStatus, SaveStatus.saved);
+      expect(synced, 1, reason: 'sync still hears of it');
+      expect(store.journals[id], isNull, reason: 'the journal is cleared');
+      // Not retried every 2 s for good.
+      await tester.pump(const Duration(seconds: 5));
+      expect(store.pageWrites, 1);
+    });
+
     testWidgets('every change is on disk within a second', (tester) async {
       final store = MemoryBoardStore();
       final id = addUntitled(store);
@@ -349,4 +382,13 @@ void main() {
       expect(AppSettings.fromJson({'penSize': 99}).penSize, 4);
     });
   });
+}
+
+/// Version history that fails, as a full disk would.
+class _BrokenVersions extends VersionStore {
+  _BrokenVersions(super.store);
+
+  @override
+  Future<void> keepWhileEditing(String notebookId, String pageId, Uint8List Function() bytes, {bool sealed = false}) async =>
+      throw const FileSystemException('No space left on device');
 }
